@@ -1,0 +1,284 @@
+
+---
+# ==============================================================================
+# CloudVault: Guarded Blue-Green Traffic Switch Orchestration Playbook
+# ==============================================================================
+# Switches production traffic using the existing tested switch scripts.
+# This playbook does not modify Docker, Nginx, Terraform, or shell scripts.
+#
+# SAFETY:
+#   1. Both authorization flags must explicitly be true.
+#   2. Target must be explicitly BLUE or GREEN.
+#   3. Current live release must be valid.
+#   4. Switching to the already-active release is refused.
+#   5. Target health endpoint must return HTTP 200 and status=healthy.
+#   6. Existing switch script must exist.
+#   7. Post-switch API and Nginx upstream must match the target.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini switch.yml \
+#     -e "cloudvault_allow_switch=true cloudvault_confirm_switch=true target_release=GREEN"
+# ==============================================================================
+
+- name: CloudVault Guarded Blue-Green Traffic Switch
+  hosts: cloudvault_servers
+  gather_facts: false
+
+  vars:
+    target_release_norm: "{{ (target_release | default('')) | upper | trim }}"
+    target_release_lower: "{{ target_release_norm | lower }}"
+
+    target_port: >-
+      {{
+        cloudvault_blue_port
+        if target_release_norm == 'BLUE'
+        else cloudvault_green_port
+      }}
+
+    target_switch_script: >-
+      {{ cloudvault_scripts_dir }}/switch-to-{{ target_release_lower }}.sh
+
+    expected_upstream_line: >-
+      server cloudvault-{{ target_release_lower }}:{{ target_port }};
+
+  tasks:
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARDS
+    # --------------------------------------------------------------------------
+
+    - name: Safety Guard 1 - Require explicit switch authorization
+      ansible.builtin.assert:
+        that:
+          - (cloudvault_allow_switch | default(false) | bool) == true
+          - (cloudvault_confirm_switch | default(false) | bool) == true
+        fail_msg: >-
+          TRAFFIC SWITCH REFUSED.
+          Both authorization flags must explicitly be true.
+          Required variables:
+          cloudvault_allow_switch=true
+          cloudvault_confirm_switch=true
+          target_release=BLUE or GREEN
+        success_msg: "Switch authorization confirmed."
+      tags:
+        - switch
+
+    - name: Safety Guard 2 - Validate requested release
+      ansible.builtin.assert:
+        that:
+          - target_release_norm in ['BLUE', 'GREEN']
+        fail_msg: >-
+          INVALID TARGET RELEASE.
+          target_release must explicitly be BLUE or GREEN.
+          Received: {{ target_release | default('UNDEFINED') }}
+        success_msg: "Target release validated: {{ target_release_norm }}"
+      tags:
+        - switch
+
+    # --------------------------------------------------------------------------
+    # IDENTIFY CURRENT PRODUCTION RELEASE
+    # --------------------------------------------------------------------------
+
+    - name: Read current live production release
+      ansible.builtin.uri:
+        url: "{{ cloudvault_version_endpoint }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 5
+      register: current_live_response
+      tags:
+        - switch
+
+    - name: Validate current production release information
+      ansible.builtin.assert:
+        that:
+          - current_live_response.json is defined
+          - current_live_response.json.release is defined
+          - (current_live_response.json.release | upper) in ['BLUE', 'GREEN']
+        fail_msg: >-
+          SAFETY STOP:
+          The current production API did not report a valid BLUE/GREEN release.
+          No traffic switch will be attempted.
+        success_msg: >-
+          Current production release:
+          {{ current_live_response.json.release | upper }}
+      tags:
+        - switch
+
+    - name: Refuse unnecessary switch to the already-active release
+      ansible.builtin.assert:
+        that:
+          - (current_live_response.json.release | upper) != target_release_norm
+        fail_msg: >-
+          SWITCH REFUSED:
+          {{ target_release_norm }} is already the active production release.
+          No switch script will be executed.
+        success_msg: >-
+          Requested target {{ target_release_norm }} is different from the
+          currently active release.
+      tags:
+        - switch
+
+    # --------------------------------------------------------------------------
+    # PRE-SWITCH HEALTH VALIDATION
+    # --------------------------------------------------------------------------
+
+    - name: Verify target release health endpoint
+      ansible.builtin.uri:
+        url: "http://localhost:{{ target_port }}/health"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 5
+      register: target_precheck_response
+      tags:
+        - switch
+
+    - name: Confirm target release reports healthy status
+      ansible.builtin.assert:
+        that:
+          - target_precheck_response.json is defined
+          - target_precheck_response.json.status is defined
+          - target_precheck_response.json.status == 'healthy'
+        fail_msg: >-
+          PRE-SWITCH HEALTH CHECK FAILED.
+          Target {{ target_release_norm }} on port {{ target_port }}
+          did not report status=healthy.
+          Production traffic remains unchanged because the switch script
+          has not been executed.
+        success_msg: >-
+          Target {{ target_release_norm }} is healthy.
+          Pre-switch validation passed.
+      tags:
+        - switch
+
+    # --------------------------------------------------------------------------
+    # VERIFY EXISTING SCRIPT BEFORE EXECUTION
+    # --------------------------------------------------------------------------
+
+    - name: Verify target switch script exists
+      ansible.builtin.stat:
+        path: "{{ target_switch_script }}"
+      register: switch_script_stat
+      tags:
+        - switch
+
+    - name: Require existing target switch script
+      ansible.builtin.assert:
+        that:
+          - switch_script_stat.stat.exists
+          - switch_script_stat.stat.isreg
+        fail_msg: >-
+          SWITCH REFUSED:
+          Required existing script not found:
+          {{ target_switch_script }}
+        success_msg: "Existing switch script verified."
+      tags:
+        - switch
+
+    # --------------------------------------------------------------------------
+    # SWITCH TRAFFIC USING EXISTING SCRIPT
+    # --------------------------------------------------------------------------
+
+    - name: Announce guarded switch operation
+      ansible.builtin.debug:
+        msg:
+          - "=================================================="
+          - " GUARDED BLUE-GREEN TRAFFIC SWITCH"
+          - "=================================================="
+          - "Current Release : {{ current_live_response.json.release | upper }}"
+          - "Target Release  : {{ target_release_norm }}"
+          - "Target Port     : {{ target_port }}"
+          - "Existing Script : {{ target_switch_script }}"
+          - "=================================================="
+      tags:
+        - switch
+
+    - name: Execute existing CloudVault traffic switch script
+      ansible.builtin.command:
+        cmd: "bash {{ target_switch_script | quote }}"
+        chdir: "{{ cloudvault_deploy_dir }}"
+      register: switch_execution_output
+      changed_when: true
+      tags:
+        - switch
+
+    - name: Display switch script output
+      ansible.builtin.debug:
+        var: switch_execution_output.stdout_lines
+      tags:
+        - switch
+
+    # --------------------------------------------------------------------------
+    # POST-SWITCH VERIFICATION
+    # --------------------------------------------------------------------------
+
+    - name: Verify live production API after switch
+      ansible.builtin.uri:
+        url: "{{ cloudvault_version_endpoint }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 5
+      register: post_switch_version
+      tags:
+        - switch
+
+    - name: Confirm live production API reports the requested release
+      ansible.builtin.assert:
+        that:
+          - post_switch_version.json is defined
+          - post_switch_version.json.release is defined
+          - (post_switch_version.json.release | upper) == target_release_norm
+        fail_msg: >-
+          POST-SWITCH VERIFICATION FAILED.
+          Expected {{ target_release_norm }},
+          but the production API reports
+          {{ post_switch_version.json.release | default('UNKNOWN') }}.
+        success_msg: >-
+          Production API confirms {{ target_release_norm }} is active.
+      tags:
+        - switch
+
+    - name: Read active Nginx upstream configuration
+      ansible.builtin.slurp:
+        src: "{{ cloudvault_nginx_upstream_conf }}"
+      register: post_switch_upstream
+      tags:
+        - switch
+
+    - name: Confirm Nginx upstream points to the requested release
+      ansible.builtin.assert:
+        that:
+          - expected_upstream_line in (post_switch_upstream.content | b64decode)
+        fail_msg: >-
+          NGINX UPSTREAM VERIFICATION FAILED.
+          Expected upstream line:
+          {{ expected_upstream_line }}
+          Actual configuration:
+          {{ post_switch_upstream.content | b64decode }}
+        success_msg: >-
+          Nginx upstream configuration confirms traffic is routed
+          to {{ target_release_norm }} on port {{ target_port }}.
+      tags:
+        - switch
+
+    # --------------------------------------------------------------------------
+    # FINAL RESULT
+    # --------------------------------------------------------------------------
+
+    - name: Report successful production traffic switch
+      ansible.builtin.debug:
+        msg:
+          - "=================================================="
+          - " TRAFFIC SWITCH VERIFIED SUCCESSFULLY"
+          - "=================================================="
+          - "Active Release : {{ post_switch_version.json.release | upper }}"
+          - "Version        : {{ post_switch_version.json.version | default('Unknown') }}"
+          - "Target Port    : {{ target_port }}"
+          - "Nginx Upstream : Verified"
+          - "API Release    : Verified"
+          - "=================================================="
+      tags:
+        - switch

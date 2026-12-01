@@ -1,0 +1,351 @@
+---
+# ==============================================================================
+# CloudVault: Application, Docker, Blue-Green & Storage Verification Tasks
+# ==============================================================================
+# Read-only verification tasks.
+# Does not deploy, switch traffic, restart services, install packages,
+# or modify persistent data.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. DOCKER & CONTAINER VERIFICATION
+# ------------------------------------------------------------------------------
+
+- name: Check Docker service status
+  ansible.builtin.command:
+    cmd: systemctl is-active docker
+  register: docker_service_status
+  changed_when: false
+  failed_when: docker_service_status.stdout != "active"
+  tags:
+    - docker
+    - verify
+
+- name: Retrieve Docker engine version
+  ansible.builtin.command:
+    cmd: docker --version
+  register: docker_version_output
+  changed_when: false
+  tags:
+    - docker
+    - verify
+
+- name: Retrieve Docker Compose version
+  ansible.builtin.command:
+    cmd: docker compose version
+  register: docker_compose_version_output
+  changed_when: false
+  tags:
+    - docker
+    - verify
+
+- name: Inspect running Docker containers
+  ansible.builtin.command:
+    cmd: docker ps --format "{{ '{{.Names}}|{{.Status}}|{{.Ports}}' }}"
+  register: docker_ps_output
+  changed_when: false
+  tags:
+    - docker
+    - verify
+
+- name: Parse running container details
+  ansible.builtin.set_fact:
+    running_containers: "{{ docker_ps_output.stdout_lines | map('regex_replace', '^([^|]+).*', '\\1') | list }}"
+  tags:
+    - docker
+    - verify
+
+- name: Display Docker environment status
+  ansible.builtin.debug:
+    msg:
+      - "=================================================="
+      - " DOCKER & CONTAINER STATUS"
+      - "=================================================="
+      - "Docker Service      : {{ docker_service_status.stdout }}"
+      - "Docker Version      : {{ docker_version_output.stdout }}"
+      - "Docker Compose      : {{ docker_compose_version_output.stdout }}"
+      - "Running Containers  : {{ running_containers | join(', ') }}"
+      - "=================================================="
+  tags:
+    - docker
+    - verify
+
+- name: Verify all required CloudVault containers are running
+  ansible.builtin.assert:
+    that:
+      - item in running_containers
+    fail_msg: >-
+      Container '{{ item }}' is NOT running!
+      Active containers: {{ running_containers }}
+    success_msg: "Container '{{ item }}' is running."
+  loop: "{{ cloudvault_containers }}"
+  tags:
+    - docker
+    - verify
+
+# ------------------------------------------------------------------------------
+# 2. CLOUDVAULT HEALTH & ENDPOINT VERIFICATION
+# ------------------------------------------------------------------------------
+
+- name: Probe Blue direct health endpoint (Port 8001)
+  ansible.builtin.uri:
+    url: "{{ cloudvault_blue_health_endpoint }}"
+    method: GET
+    return_content: true
+    status_code: 200
+    timeout: 5
+  register: blue_health_response
+  tags:
+    - health
+    - verify
+
+- name: Probe Green direct health endpoint (Port 8002)
+  ansible.builtin.uri:
+    url: "{{ cloudvault_green_health_endpoint }}"
+    method: GET
+    return_content: true
+    status_code: 200
+    timeout: 5
+  register: green_health_response
+  tags:
+    - health
+    - verify
+
+- name: Probe Nginx reverse proxy health endpoint (Port 80)
+  ansible.builtin.uri:
+    url: "{{ cloudvault_health_endpoint }}"
+    method: GET
+    return_content: true
+    status_code: 200
+    timeout: 5
+  register: nginx_health_response
+  tags:
+    - health
+    - verify
+
+- name: Probe Nginx live API version endpoint (Port 80)
+  ansible.builtin.uri:
+    url: "{{ cloudvault_version_endpoint }}"
+    method: GET
+    return_content: true
+    status_code: 200
+    timeout: 5
+  register: live_version_response
+  tags:
+    - health
+    - blue_green
+    - verify
+
+- name: Probe Main UI endpoint through Nginx (Port 80)
+  ansible.builtin.uri:
+    url: "{{ cloudvault_url }}/"
+    method: GET
+    return_content: false
+    status_code: 200
+    timeout: 5
+  register: main_ui_response
+  tags:
+    - health
+    - verify
+
+- name: Validate live API release information
+  ansible.builtin.assert:
+    that:
+      - (live_version_response.json.release | default('') | upper | trim) in ['BLUE', 'GREEN']
+      - live_version_response.json.version is defined
+    fail_msg: >-
+      Live /api/version endpoint returned invalid or incomplete release data.
+      Expected release BLUE or GREEN and a version value.
+    success_msg: >-
+      Live production API verified:
+      {{ live_version_response.json.release }}
+      (v{{ live_version_response.json.version }}).
+  tags:
+    - health
+    - blue_green
+    - verify
+
+- name: Display application health check summary
+  ansible.builtin.debug:
+    msg:
+      - "=================================================="
+      - " CLOUDVAULT APPLICATION HEALTH & VERSION"
+      - "=================================================="
+      - "Blue (Port 8001)    : {{ blue_health_response.json.status | default('UNKNOWN') }} (Release: {{ blue_health_response.json.release | default('?') }}, v{{ blue_health_response.json.version | default('?') }}, DB: {{ blue_health_response.json.database | default('?') }})"
+      - "Green (Port 8002)   : {{ green_health_response.json.status | default('UNKNOWN') }} (Release: {{ green_health_response.json.release | default('?') }}, v{{ green_health_response.json.version | default('?') }}, DB: {{ green_health_response.json.database | default('?') }})"
+      - "Nginx Health (80)   : {{ nginx_health_response.json.status | default('UNKNOWN') }}"
+      - "Live Production API : RELEASE={{ live_version_response.json.release | default('UNKNOWN') }} (v{{ live_version_response.json.version | default('?') }}) [Env: {{ live_version_response.json.environment | default('?') }}]"
+      - "Main Web UI (80)    : HTTP {{ main_ui_response.status }} OK"
+      - "=================================================="
+  tags:
+    - health
+    - blue_green
+    - verify
+
+# ------------------------------------------------------------------------------
+# 3. BLUE-GREEN CONFIGURATION & CONSISTENCY VERIFICATION
+# ------------------------------------------------------------------------------
+
+- name: Read active Nginx upstream configuration file
+  ansible.builtin.slurp:
+    src: "{{ cloudvault_nginx_upstream_conf }}"
+  register: nginx_upstream_conf_raw
+  tags:
+    - blue_green
+    - verify
+
+- name: Decode active Nginx upstream configuration
+  ansible.builtin.set_fact:
+    nginx_upstream_content: "{{ nginx_upstream_conf_raw.content | b64decode }}"
+  tags:
+    - blue_green
+    - verify
+
+- name: Identify active upstream release from Nginx configuration
+  ansible.builtin.set_fact:
+    nginx_configured_release: >-
+      {% if 'cloudvault-blue:8001' in nginx_upstream_content %}
+      BLUE
+      {% elif 'cloudvault-green:8002' in nginx_upstream_content %}
+      GREEN
+      {% else %}
+      UNKNOWN
+      {% endif %}
+  tags:
+    - blue_green
+    - verify
+
+- name: Normalize active Nginx upstream release
+  ansible.builtin.set_fact:
+    nginx_configured_release_norm: "{{ nginx_configured_release | upper | trim }}"
+    live_api_release_norm: "{{ (live_version_response.json.release | default('')) | upper | trim }}"
+  tags:
+    - blue_green
+    - verify
+
+- name: Display active upstream comparison
+  ansible.builtin.debug:
+    msg:
+      - "=================================================="
+      - " BLUE-GREEN UPSTREAM CONSISTENCY CHECK"
+      - "=================================================="
+      - "Nginx Configured Upstream: {{ nginx_configured_release_norm }}"
+      - "Live /api/version Release: {{ live_api_release_norm }}"
+      - "=================================================="
+  tags:
+    - blue_green
+    - verify
+
+- name: Verify Nginx upstream configuration matches live API release
+  ansible.builtin.assert:
+    that:
+      - nginx_configured_release_norm in ['BLUE', 'GREEN']
+      - nginx_configured_release_norm == live_api_release_norm
+    fail_msg: >-
+      CONFIGURATION MISMATCH:
+      Nginx upstream is configured for '{{ nginx_configured_release_norm }}'
+      but the live /api/version endpoint reports '{{ live_api_release_norm }}'.
+      Investigate the upstream configuration and application routing.
+    success_msg: >-
+      Consistency verified:
+      Nginx upstream and live API both report '{{ live_api_release_norm }}'.
+  tags:
+    - blue_green
+    - verify
+
+# ------------------------------------------------------------------------------
+# 4. PERSISTENT STORAGE VERIFICATION
+# ------------------------------------------------------------------------------
+
+- name: List CloudVault persistent Docker volumes
+  ansible.builtin.command:
+    cmd: docker volume ls --filter name=cloudvault --format "{{ '{{.Name}}' }}"
+  register: docker_volumes_output
+  changed_when: false
+  tags:
+    - volumes
+    - verify
+
+- name: Display existing persistent volumes
+  ansible.builtin.debug:
+    msg:
+      - "=================================================="
+      - " DOCKER PERSISTENT VOLUMES"
+      - "=================================================="
+      - "Detected Volumes: {{ docker_volumes_output.stdout_lines | join(', ') }}"
+      - "=================================================="
+  tags:
+    - volumes
+    - verify
+
+- name: Verify all expected persistent volumes exist
+  ansible.builtin.assert:
+    that:
+      - item in docker_volumes_output.stdout_lines
+    fail_msg: "Persistent volume '{{ item }}' is MISSING from Docker engine!"
+    success_msg: "Volume '{{ item }}' verified."
+  loop: "{{ cloudvault_persistent_volumes }}"
+  tags:
+    - volumes
+    - verify
+
+- name: Inspect persistent volume mountpoints
+  ansible.builtin.command:
+    cmd: "docker volume inspect --format {{ '{{.Name}}: {{.Mountpoint}}' | quote }} {{ item | quote }}"
+  loop: "{{ cloudvault_persistent_volumes }}"
+  register: volume_inspect_output
+  changed_when: false
+  tags:
+    - volumes
+    - verify
+
+- name: Report persistent volume mountpoints
+  ansible.builtin.debug:
+    msg: "{{ item.stdout }}"
+  loop: "{{ volume_inspect_output.results }}"
+  tags:
+    - volumes
+    - verify
+
+# ------------------------------------------------------------------------------
+# 5. NAGIOS MONITORING STATUS VERIFICATION (OPTIONAL / NON-BLOCKING)
+# ------------------------------------------------------------------------------
+
+- name: Check standard Nagios systemd services on Application Server
+  ansible.builtin.shell: |
+    for svc in nagios4 nagios; do
+      if systemctl list-unit-files "${svc}.service" --no-legend 2>/dev/null | grep -q "${svc}.service"; then
+        state=$(systemctl is-active "${svc}" 2>/dev/null || true)
+        echo "${svc}:${state:-inactive}"
+        exit 0
+      fi
+    done
+    echo "none:not_installed"
+  register: nagios_service_probe
+  changed_when: false
+  failed_when: false
+  tags:
+    - monitoring
+    - verify
+
+- name: Parse detected Nagios service status
+  ansible.builtin.set_fact:
+    nagios_detected_name: "{{ (nagios_service_probe.stdout | default('none:not_installed')).split(':')[0] }}"
+    nagios_detected_state: "{{ (nagios_service_probe.stdout | default('none:not_installed')).split(':')[1] | default('not_installed') }}"
+  tags:
+    - monitoring
+    - verify
+
+- name: Report Nagios monitoring daemon status
+  ansible.builtin.debug:
+    msg:
+      - "=================================================="
+      - " NAGIOS MONITORING STATUS"
+      - "=================================================="
+      - "Detected Service : {{ nagios_detected_name }}"
+      - "Status          : {{ 'ACTIVE & RUNNING (' ~ nagios_detected_name ~ ')' if nagios_detected_state == 'active' else ('INSTALLED BUT INACTIVE' if nagios_detected_state == 'inactive' else 'NOT INSTALLED (Planned Phase 5)') }}"
+      - "Role            : Nagios runs on Application Server (not Controller) to monitor endpoints."
+      - "=================================================="
+  tags:
+    - monitoring
+    - verify

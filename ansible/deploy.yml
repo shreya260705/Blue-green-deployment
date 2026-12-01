@@ -1,0 +1,244 @@
+---
+# ==============================================================================
+# CloudVault: Guarded Deployment Orchestration Playbook
+# ==============================================================================
+# Deploys a specified release (BLUE or GREEN) by orchestrating the existing,
+# tested project deployment script (scripts/deploy.sh).
+#
+# SAFETY GUARDS:
+#   1. Deployment is disabled by default. BOTH authorization variables must
+#      explicitly be set to true.
+#   2. target_release must be explicitly provided and must be BLUE or GREEN.
+#   3. Current live production release is queried from /api/version.
+#   4. Live release data must be valid (BLUE or GREEN). Invalid data fails
+#      closed and deployment is NOT executed.
+#   5. Deployment to the active production slot is blocked by default.
+#   6. Exceptional active-slot deployment requires TWO separate overrides:
+#      - cloudvault_override_active_slot_deploy=true
+#      - cloudvault_confirm_active_slot_override=true
+#   7. Docker Compose configuration is validated before deployment.
+#   8. Existing tested deploy.sh script is reused.
+#   9. Live production release is verified after deployment.
+#
+# NORMAL DEPLOYMENT USAGE:
+#   ansible-playbook -i inventory.ini deploy.yml \
+#     -e "cloudvault_allow_deploy=true cloudvault_confirm_deploy=true target_release=GREEN"
+#
+# EXCEPTIONAL ACTIVE-SLOT OVERRIDE:
+#   Only use this when absolutely necessary and after understanding the risk.
+#   Both override variables must be explicitly enabled.
+# ==============================================================================
+
+- name: CloudVault Guarded Deployment Orchestration
+  hosts: cloudvault_servers
+  gather_facts: false
+
+  vars:
+    target_release_norm: "{{ (target_release | default('')) | upper | trim }}"
+
+  tasks:
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 1: EXPLICIT DEPLOYMENT AUTHORIZATION
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 1 - Enforce explicit deployment authorization
+      ansible.builtin.assert:
+        that:
+          - (cloudvault_allow_deploy | default(false) | bool) == true
+          - (cloudvault_confirm_deploy | default(false) | bool) == true
+        fail_msg: >-
+          DEPLOYMENT REFUSED: Deployment authorization is disabled by default.
+          Both authorization variables must explicitly be true:
+          cloudvault_allow_deploy=true
+          cloudvault_confirm_deploy=true
+          Also provide target_release=BLUE or target_release=GREEN.
+        success_msg: "Deployment authorization confirmed."
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 2: TARGET RELEASE VALIDATION
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 2 - Validate target release parameter
+      ansible.builtin.assert:
+        that:
+          - target_release_norm in ['BLUE', 'GREEN']
+        fail_msg: >-
+          INVALID RELEASE: '{{ target_release | default('UNDEFINED') }}'.
+          target_release must be either BLUE or GREEN.
+        success_msg: "Target release validated: {{ target_release_norm }}"
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # QUERY CURRENT PRODUCTION RELEASE
+    # --------------------------------------------------------------------------
+    - name: Query current live production release before deployment
+      ansible.builtin.uri:
+        url: "{{ cloudvault_version_endpoint }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 5
+      register: pre_deploy_version
+      tags:
+        - deploy
+
+    # Normalize the current production release for reliable comparison.
+    - name: Normalize current live production release
+      ansible.builtin.set_fact:
+        current_release_norm: "{{ (pre_deploy_version.json.release | default('')) | upper | trim }}"
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 3: VALIDATE LIVE RELEASE DATA
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 3 - Validate current live release data
+      ansible.builtin.assert:
+        that:
+          - current_release_norm in ['BLUE', 'GREEN']
+          - pre_deploy_version.json.version is defined
+        fail_msg: >-
+          DEPLOYMENT REFUSED: The live version endpoint returned invalid or
+          incomplete release information.
+          Expected release to be BLUE or GREEN and version information to exist.
+          Actual release received: '{{ current_release_norm }}'.
+          Verify the application health and /api/version endpoint before retrying.
+        success_msg: >-
+          Live production release validated:
+          {{ current_release_norm }}
+          Version: {{ pre_deploy_version.json.version }}
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 4: ACTIVE PRODUCTION SLOT PROTECTION
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 4 - Protect active production slot from accidental rebuild
+      ansible.builtin.assert:
+        that:
+          - >-
+            (target_release_norm != current_release_norm) or
+            (
+              (cloudvault_override_active_slot_deploy | default(false) | bool)
+              and
+              (cloudvault_confirm_active_slot_override | default(false) | bool)
+            )
+        fail_msg: >-
+          ACTIVE SLOT PROTECTION:
+          Target release '{{ target_release_norm }}' is currently the active
+          production release.
+          Deploying to the active slot risks disrupting live production traffic.
+
+          Normal Blue-Green deployment requires deploying to the inactive slot:
+          '{{ 'GREEN' if current_release_norm == 'BLUE' else 'BLUE' }}'.
+
+          An exceptional active-slot deployment requires BOTH explicit overrides:
+          cloudvault_override_active_slot_deploy=true
+          cloudvault_confirm_active_slot_override=true
+
+          Deployment has been refused.
+        success_msg: >-
+          Active-slot protection passed.
+          Live release: '{{ current_release_norm }}'.
+          Target release: '{{ target_release_norm }}'.
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # VERIFY DEPLOYMENT SCRIPT
+    # --------------------------------------------------------------------------
+    - name: Verify deployment script exists and is executable
+      ansible.builtin.stat:
+        path: "{{ cloudvault_scripts_dir }}/deploy.sh"
+      register: deploy_script_stat
+      failed_when: >-
+        not deploy_script_stat.stat.exists or
+        not deploy_script_stat.stat.executable
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # VALIDATE DOCKER COMPOSE BEFORE DEPLOYMENT
+    # --------------------------------------------------------------------------
+    - name: Validate Docker Compose configuration before deployment
+      ansible.builtin.command:
+        cmd: docker compose -f docker/docker-compose.yml config -q
+        chdir: "{{ cloudvault_deploy_dir }}"
+      changed_when: false
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # DISPLAY DEPLOYMENT PLAN
+    # --------------------------------------------------------------------------
+    - name: Announce intended deployment action
+      ansible.builtin.debug:
+        msg:
+          - "=================================================="
+          - " INITIATING GUARDED CLOUDVAULT DEPLOYMENT"
+          - "=================================================="
+          - "Current Live Release : {{ current_release_norm }} (v{{ pre_deploy_version.json.version }})"
+          - "Target Deploy Release: {{ target_release_norm }}"
+          - "Deploy Script        : {{ cloudvault_scripts_dir }}/deploy.sh"
+          - "Compose File         : {{ cloudvault_compose_file }}"
+          - "=================================================="
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # EXECUTE EXISTING TESTED DEPLOYMENT SCRIPT
+    # --------------------------------------------------------------------------
+    - name: Execute CloudVault deployment workflow (scripts/deploy.sh)
+      ansible.builtin.command:
+        cmd: "bash scripts/deploy.sh {{ target_release_norm }}"
+        chdir: "{{ cloudvault_deploy_dir }}"
+      register: deploy_execution_output
+      changed_when: true
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # DISPLAY DEPLOYMENT OUTPUT
+    # --------------------------------------------------------------------------
+    - name: Display deployment script execution output
+      ansible.builtin.debug:
+        msg: "{{ deploy_execution_output.stdout_lines }}"
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # VERIFY LIVE PRODUCTION AFTER DEPLOYMENT
+    # --------------------------------------------------------------------------
+    - name: Verify live production endpoint after deployment
+      ansible.builtin.uri:
+        url: "{{ cloudvault_version_endpoint }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 5
+      register: post_deploy_version
+      tags:
+        - deploy
+
+    # --------------------------------------------------------------------------
+    # FINAL DEPLOYMENT ASSERTION
+    # --------------------------------------------------------------------------
+    - name: Confirm target release is now receiving live production traffic
+      ansible.builtin.assert:
+        that:
+          - ((post_deploy_version.json.release | default('')) | upper | trim) == target_release_norm
+        fail_msg: >-
+          POST-DEPLOYMENT VERIFICATION FAILED:
+          Expected live release '{{ target_release_norm }}',
+          but the live API reports
+          '{{ post_deploy_version.json.release | default('UNKNOWN') }}'.
+          Investigate deployment and production health immediately.
+        success_msg: >-
+          DEPLOYMENT SUCCESSFUL:
+          Production traffic is now live on
+          {{ post_deploy_version.json.release }}
+          (v{{ post_deploy_version.json.version }}).
+      tags:
+        - deploy

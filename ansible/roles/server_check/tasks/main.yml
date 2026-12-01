@@ -1,0 +1,108 @@
+---
+# ==============================================================================
+# CloudVault: Server Infrastructure Verification Tasks
+# ==============================================================================
+# Read-only checks for server infrastructure.
+# No packages, services, configurations, or files are modified.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. IDENTIFY ROOT FILESYSTEM
+# ------------------------------------------------------------------------------
+- name: Extract root filesystem mount facts
+  ansible.builtin.set_fact:
+    root_mount: "{{ (ansible_mounts | default([]) | selectattr('mount', 'equalto', '/') | list | first) | default({}) }}"
+  tags:
+    - server
+    - verify
+
+# ------------------------------------------------------------------------------
+# 2. VALIDATE ROOT FILESYSTEM FACTS
+# ------------------------------------------------------------------------------
+- name: Validate root filesystem facts are available
+  ansible.builtin.assert:
+    that:
+      - root_mount.size_total is defined
+      - root_mount.size_available is defined
+      - (root_mount.size_total | default(0) | int) > 0
+    fail_msg: >-
+      SERVER VERIFICATION FAILED:
+      Root filesystem mount facts are missing or invalid.
+      Unable to calculate disk capacity safely.
+      Verify Ansible gathered mount facts correctly.
+    success_msg: "Root filesystem facts successfully collected."
+  tags:
+    - server
+    - verify
+
+# ------------------------------------------------------------------------------
+# 3. CALCULATE DISK SPACE METRICS
+# ------------------------------------------------------------------------------
+- name: Calculate disk space metrics
+  ansible.builtin.set_fact:
+    root_disk_total_gb: "{{ (root_mount.size_total / (1024 * 1024 * 1024)) | round(2) }}"
+    root_disk_free_gb: "{{ (root_mount.size_available / (1024 * 1024 * 1024)) | round(2) }}"
+    root_disk_used_percent: "{{ (((root_mount.size_total - root_mount.size_available) / root_mount.size_total) * 100) | round(1) }}"
+  tags:
+    - server
+    - verify
+
+# ------------------------------------------------------------------------------
+# 4. DISPLAY SERVER VERIFICATION REPORT
+# ------------------------------------------------------------------------------
+- name: Display comprehensive server facts
+  ansible.builtin.debug:
+    msg:
+      - "=================================================="
+      - " CLOUDVAULT SERVER VERIFICATION REPORT"
+      - "=================================================="
+      - "Host                : {{ ansible_hostname }} ({{ ansible_default_ipv4.address | default(inventory_hostname) }})"
+      - "OS Distribution      : {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_distribution_release }})"
+      - "Kernel Version      : {{ ansible_kernel }}"
+      - "Architecture         : {{ ansible_architecture }} ({{ ansible_processor_vcpus }} vCPUs)"
+      - "Total Memory        : {{ ansible_memtotal_mb }} MB"
+      - "Free Memory         : {{ ansible_memfree_mb }} MB"
+      - "Root Disk Total     : {{ root_disk_total_gb }} GB"
+      - "Root Disk Available : {{ root_disk_free_gb }} GB ({{ root_disk_used_percent }}% used)"
+      - "System Uptime       : {{ (ansible_uptime_seconds / 3600) | round(1) }} hours"
+      - "=================================================="
+  tags:
+    - server
+    - verify
+
+# ------------------------------------------------------------------------------
+# 5. VERIFY SUPPORTED OPERATING SYSTEM
+# ------------------------------------------------------------------------------
+- name: Verify host is running supported Ubuntu version
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == "Ubuntu"
+      - (ansible_distribution_major_version | int) >= 22
+    fail_msg: >-
+      Unsupported OS:
+      CloudVault requires Ubuntu 22.04 or newer.
+      Detected {{ ansible_distribution }} {{ ansible_distribution_version }}.
+    success_msg: >-
+      OS verified:
+      {{ ansible_distribution }} {{ ansible_distribution_version }}.
+  tags:
+    - server
+    - verify
+
+# ------------------------------------------------------------------------------
+# 6. VERIFY MINIMUM AVAILABLE DISK SPACE
+# ------------------------------------------------------------------------------
+- name: Verify minimum available disk space
+  ansible.builtin.assert:
+    that:
+      - (root_disk_free_gb | float) >= (cloudvault_min_disk_free_gb | float)
+    fail_msg: >-
+      LOW DISK SPACE ALERT:
+      Available disk {{ root_disk_free_gb }} GB is below the required minimum
+      {{ cloudvault_min_disk_free_gb }} GB.
+    success_msg: >-
+      Disk space verified:
+      {{ root_disk_free_gb }} GB available on root partition.
+  tags:
+    - server
+    - verify

@@ -1,0 +1,1 @@
+{"name":"cloudvault-blue","version":"1.0.0","private":true,"type":"module","scripts":{"dev":"vite --host 0.0.0.0","build":"vite build","start":"node server/index.js"},"dependencies":{"@vitejs/plugin-react":"^4.3.4","express":"^4.21.2","lucide-react":"^0.468.0","multer":"^2.0.2","react":"^18.3.1","react-dom":"^18.3.1","vite":"^6.0.7"}}

@@ -1,0 +1,93 @@
+---
+# ==============================================================================
+# CloudVault: Ansible Shared Group Variables
+# ==============================================================================
+# Shared configuration for CloudVault Ansible automation.
+# Contains deployment paths, container definitions, endpoints, and safety guards.
+# Mutating operations are disabled by default and require explicit authorization.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# APPLICATION DEPLOYMENT PATHS ON MANAGED NODE
+# ------------------------------------------------------------------------------
+cloudvault_deploy_dir: "/home/ubuntu/cloudvault"
+cloudvault_compose_file: "/home/ubuntu/cloudvault/docker/docker-compose.yml"
+cloudvault_scripts_dir: "/home/ubuntu/cloudvault/scripts"
+cloudvault_nginx_upstream_conf: "/home/ubuntu/cloudvault/nginx/active-upstream.conf"
+
+# ------------------------------------------------------------------------------
+# EXPECTED DOCKER CONTAINERS
+# ------------------------------------------------------------------------------
+cloudvault_containers:
+  - cloudvault-blue
+  - cloudvault-green
+  - cloudvault-nginx
+
+cloudvault_blue_container: "cloudvault-blue"
+cloudvault_green_container: "cloudvault-green"
+cloudvault_nginx_container: "cloudvault-nginx"
+
+# ------------------------------------------------------------------------------
+# APPLICATION PORTS
+# ------------------------------------------------------------------------------
+cloudvault_http_port: 80
+cloudvault_blue_port: 8001
+cloudvault_green_port: 8002
+
+# ------------------------------------------------------------------------------
+# LOCAL URLS ON MANAGED NODE
+# ------------------------------------------------------------------------------
+cloudvault_url: "http://localhost"
+cloudvault_blue_url: "http://localhost:8001"
+cloudvault_green_url: "http://localhost:8002"
+
+# ------------------------------------------------------------------------------
+# APPLICATION HEALTH AND VERSION ENDPOINTS
+# ------------------------------------------------------------------------------
+cloudvault_health_endpoint: "http://localhost/health"
+cloudvault_version_endpoint: "http://localhost/api/version"
+
+cloudvault_blue_health_endpoint: "http://localhost:8001/health"
+cloudvault_green_health_endpoint: "http://localhost:8002/health"
+
+# ------------------------------------------------------------------------------
+# PERSISTENT DOCKER VOLUMES
+# ------------------------------------------------------------------------------
+cloudvault_persistent_volumes:
+  - cloudvault-data
+  - cloudvault-uploads
+
+# ------------------------------------------------------------------------------
+# SERVER RESOURCE SAFETY THRESHOLDS
+# ------------------------------------------------------------------------------
+# Minimum required root disk space for server safety checks.
+cloudvault_min_disk_free_gb: 2
+
+# ------------------------------------------------------------------------------
+# DEPLOYMENT SAFETY GUARDS
+# ------------------------------------------------------------------------------
+# Deployment is disabled unless BOTH authorization flags are explicitly enabled.
+cloudvault_allow_deploy: false
+cloudvault_confirm_deploy: false
+
+# ------------------------------------------------------------------------------
+# ACTIVE PRODUCTION SLOT OVERRIDE GUARDS
+# ------------------------------------------------------------------------------
+# Rebuilding the currently active production slot is blocked by default.
+# Exceptional override requires BOTH variables to be explicitly true.
+cloudvault_override_active_slot_deploy: false
+cloudvault_confirm_active_slot_override: false
+
+# ------------------------------------------------------------------------------
+# BLUE-GREEN SWITCH SAFETY GUARDS
+# ------------------------------------------------------------------------------
+# Traffic switching is disabled by default.
+cloudvault_allow_switch: false
+cloudvault_confirm_switch: false
+
+# ------------------------------------------------------------------------------
+# ROLLBACK SAFETY GUARDS
+# ------------------------------------------------------------------------------
+# Rollback is disabled unless BOTH authorization flags are explicitly enabled.
+cloudvault_allow_rollback: false
+cloudvault_confirm_rollback: false

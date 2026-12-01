@@ -1,0 +1,23 @@
+# Local Terraform files
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Terraform directories
+.terraform/
+
+# Local variable definitions with potential secrets/custom IPs
+*.tfvars
+!*.tfvars.example
+
+# Override files
+*.override.tf
+*.override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Private keys and certificates
+*.pem
+*.key
+*.pub

@@ -1,0 +1,225 @@
+---
+# ==============================================================================
+# CloudVault: Guarded Automated Rollback Orchestration Playbook
+# ==============================================================================
+# Restores a previous release by orchestrating the existing tested rollback
+# script (scripts/rollback.sh).
+#
+# SAFETY GUARDS:
+#   1. Rollback is disabled by default. BOTH authorization variables must
+#      explicitly be true.
+#   2. Optional target_release must be BLUE or GREEN.
+#   3. Current live release is queried from /api/version.
+#   4. Current live release data must be valid before calculating a rollback.
+#   5. Automatic rollback selects the opposite of the currently live slot.
+#   6. Explicit rollback to the already active release is refused.
+#   7. Existing rollback.sh is checked before execution.
+#   8. Live production release is verified after rollback.
+#
+# AUTOMATIC OPPOSITE ROLLBACK:
+#   ansible-playbook -i inventory.ini rollback.yml \
+#     -e "cloudvault_allow_rollback=true cloudvault_confirm_rollback=true"
+#
+# EXPLICIT TARGET ROLLBACK:
+#   ansible-playbook -i inventory.ini rollback.yml \
+#     -e "cloudvault_allow_rollback=true cloudvault_confirm_rollback=true target_release=BLUE"
+# ==============================================================================
+
+- name: CloudVault Guarded Automated Rollback
+  hosts: cloudvault_servers
+  gather_facts: false
+
+  vars:
+    target_release_norm: "{{ (target_release | default('')) | upper | trim }}"
+
+  tasks:
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 1: EXPLICIT ROLLBACK AUTHORIZATION
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 1 - Enforce explicit rollback authorization
+      ansible.builtin.assert:
+        that:
+          - (cloudvault_allow_rollback | default(false) | bool) == true
+          - (cloudvault_confirm_rollback | default(false) | bool) == true
+        fail_msg: >-
+          ROLLBACK REFUSED: Rollback authorization is disabled by default.
+          Both authorization variables must explicitly be true:
+          cloudvault_allow_rollback=true
+          cloudvault_confirm_rollback=true
+          target_release is optional.
+        success_msg: "Rollback authorization confirmed."
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 2: VALIDATE OPTIONAL TARGET
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 2 - Validate optional target release parameter
+      ansible.builtin.assert:
+        that:
+          - target_release_norm in ['BLUE', 'GREEN', '']
+        fail_msg: >-
+          INVALID RELEASE: '{{ target_release | default('UNDEFINED') }}'.
+          target_release must be BLUE, GREEN, or omitted for automatic rollback.
+        success_msg: "Rollback target parameter validated."
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # QUERY CURRENT LIVE PRODUCTION RELEASE
+    # --------------------------------------------------------------------------
+    - name: Query current live production release before rollback
+      ansible.builtin.uri:
+        url: "{{ cloudvault_version_endpoint }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 5
+      register: pre_rollback_version
+      tags:
+        - rollback
+
+    - name: Normalize current live production release
+      ansible.builtin.set_fact:
+        current_release_norm: "{{ (pre_rollback_version.json.release | default('')) | upper | trim }}"
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 3: VALIDATE LIVE RELEASE DATA
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 3 - Validate current live release data
+      ansible.builtin.assert:
+        that:
+          - current_release_norm in ['BLUE', 'GREEN']
+          - pre_rollback_version.json.version is defined
+        fail_msg: >-
+          ROLLBACK REFUSED: The live version endpoint returned invalid or
+          incomplete release information.
+          Expected release to be BLUE or GREEN and version information to exist.
+          Actual release received: '{{ current_release_norm }}'.
+          Verify production health and the /api/version endpoint before retrying.
+        success_msg: >-
+          Current live production release validated:
+          {{ current_release_norm }}
+          Version: {{ pre_rollback_version.json.version }}
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # CALCULATE EXPECTED TARGET
+    # --------------------------------------------------------------------------
+    - name: Calculate expected rollback target release
+      ansible.builtin.set_fact:
+        expected_target_norm: >-
+          {{ target_release_norm if target_release_norm != '' else ('BLUE' if current_release_norm == 'GREEN' else 'GREEN') }}
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # SAFETY GUARD 4: PREVENT REDUNDANT ROLLBACK
+    # --------------------------------------------------------------------------
+    - name: Safety Guard 4 - Refuse rollback to already active release
+      ansible.builtin.assert:
+        that:
+          - target_release_norm == '' or target_release_norm != current_release_norm
+        fail_msg: >-
+          ROLLBACK NO-OP REFUSED:
+          Explicit rollback target '{{ target_release_norm }}' is already the
+          active live production release.
+          No rollback action is required. Aborting to avoid false rollback
+          state claims.
+        success_msg: >-
+          Rollback target confirmed.
+          Current live release: '{{ current_release_norm }}'.
+          Expected rollback target: '{{ expected_target_norm | trim }}'.
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # VERIFY ROLLBACK SCRIPT
+    # --------------------------------------------------------------------------
+    - name: Verify rollback script exists and is executable
+      ansible.builtin.stat:
+        path: "{{ cloudvault_scripts_dir }}/rollback.sh"
+      register: rollback_script_stat
+      failed_when: >-
+        not rollback_script_stat.stat.exists or
+        not rollback_script_stat.stat.executable
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # DISPLAY ROLLBACK PLAN
+    # --------------------------------------------------------------------------
+    - name: Announce intended rollback action
+      ansible.builtin.debug:
+        msg:
+          - "=================================================="
+          - " INITIATING GUARDED CLOUDVAULT ROLLBACK"
+          - "=================================================="
+          - "Currently Active   : {{ current_release_norm }} (v{{ pre_rollback_version.json.version }})"
+          - "Rollback Mode      : {{ 'EXPLICIT TARGET' if target_release_norm != '' else 'AUTOMATIC OPPOSITE' }}"
+          - "Expected Target    : {{ expected_target_norm | trim }}"
+          - "Rollback Script    : {{ cloudvault_scripts_dir }}/rollback.sh"
+          - "=================================================="
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # EXECUTE EXISTING TESTED ROLLBACK SCRIPT
+    # --------------------------------------------------------------------------
+    - name: Execute CloudVault rollback script
+      ansible.builtin.command:
+        cmd: "bash scripts/rollback.sh {{ target_release_norm }}"
+        chdir: "{{ cloudvault_deploy_dir }}"
+      register: rollback_execution_output
+      changed_when: true
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # DISPLAY ROLLBACK OUTPUT
+    # --------------------------------------------------------------------------
+    - name: Display rollback script execution output
+      ansible.builtin.debug:
+        msg: "{{ rollback_execution_output.stdout_lines }}"
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # VERIFY LIVE PRODUCTION AFTER ROLLBACK
+    # --------------------------------------------------------------------------
+    - name: Verify live production endpoint after rollback
+      ansible.builtin.uri:
+        url: "{{ cloudvault_version_endpoint }}"
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 5
+      register: post_rollback_version
+      tags:
+        - rollback
+
+    # --------------------------------------------------------------------------
+    # FINAL ROLLBACK ASSERTION
+    # --------------------------------------------------------------------------
+    - name: Confirm production release was accurately restored to expected target
+      ansible.builtin.assert:
+        that:
+          - ((post_rollback_version.json.release | default('')) | upper | trim) == (expected_target_norm | trim)
+          - post_rollback_version.json.version is defined
+        fail_msg: >-
+          ROLLBACK VERIFICATION FAILED:
+          Expected live release '{{ expected_target_norm | trim }}',
+          but the live API reports
+          '{{ post_rollback_version.json.release | default('UNKNOWN') }}'.
+          Investigate production state and application health immediately.
+        success_msg: >-
+          ROLLBACK COMPLETED:
+          Production traffic is now live on
+          {{ post_rollback_version.json.release }}
+          (v{{ post_rollback_version.json.version }}).
+      tags:
+        - rollback

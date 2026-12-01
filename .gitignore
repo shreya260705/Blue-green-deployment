@@ -1,0 +1,59 @@
+node_modules/
+dist/
+storage/
+*.log
+
+# Environment files
+.env
+.env.*
+*.env
+!.env.example
+
+# Terraform state, cache & variable values with secrets/IPs
+*.tfstate
+*.tfstate.*
+.terraform/
+terraform.tfvars
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+
+# AWS credentials and secret files
+.aws/
+*credentials*.csv
+*accessKeys*.csv
+rootkey.csv
+*.secret
+*.secrets
+secrets/
+
+# Nagios authentication files
+htpasswd.users
+**/htpasswd.users
+*.htpasswd
+
+# Private keys, certificates, tokens & vault passwords
+*.pem
+*.key
+*.pub
+*.ppk
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.token
+.vault_pass*
+ansible-vault-pass*
+
+# OS / Editor temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*.tmp
+*.bak
+*~
+.vscode/
+.idea/

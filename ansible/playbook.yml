@@ -1,0 +1,29 @@
+---
+# ==============================================================================
+# CloudVault: Safe Read-Only Verification Playbook
+# ==============================================================================
+# Default playbook for CloudVault.
+# Performs read-only server, Docker, application health, Blue-Green,
+# persistent volume, and monitoring checks.
+#
+# This playbook does not intentionally modify infrastructure or application state.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini playbook.yml
+#
+# Targeted checks with tags:
+#   ansible-playbook -i inventory.ini playbook.yml --tags server
+#   ansible-playbook -i inventory.ini playbook.yml --tags docker
+#   ansible-playbook -i inventory.ini playbook.yml --tags health
+#   ansible-playbook -i inventory.ini playbook.yml --tags blue_green
+#   ansible-playbook -i inventory.ini playbook.yml --tags volumes
+#   ansible-playbook -i inventory.ini playbook.yml --tags monitoring
+# ==============================================================================
+
+- name: CloudVault Blue-Green Platform Verification
+  hosts: cloudvault_servers
+  gather_facts: true
+
+  roles:
+    - role: server_check
+    - role: cloudvault_check
