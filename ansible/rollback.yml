@@ -9,8 +9,8 @@
 #   1. Rollback is disabled by default. BOTH authorization variables must
 #      explicitly be true.
 #   2. Optional target_release must be BLUE or GREEN.
-#   3. Current live release is queried from /api/version.
-#   4. Current live release data must be valid before calculating a rollback.
+#   3. Current live release is detected from the Nginx upstream config.
+#   4. Detected active release must be BLUE or GREEN before rollback.
 #   5. Automatic rollback selects the opposite of the currently live slot.
 #   6. Explicit rollback to the already active release is refused.
 #   7. Existing rollback.sh is checked before execution.
@@ -67,43 +67,37 @@
         - rollback
 
     # --------------------------------------------------------------------------
-    # QUERY CURRENT LIVE PRODUCTION RELEASE
+    # DETECT CURRENT LIVE PRODUCTION RELEASE FROM NGINX UPSTREAM
     # --------------------------------------------------------------------------
-    - name: Query current live production release before rollback
-      ansible.builtin.uri:
-        url: "{{ cloudvault_version_endpoint }}"
-        method: GET
-        return_content: true
-        status_code: 200
-        timeout: 5
-      register: pre_rollback_version
+    - name: Detect current production release from Nginx upstream
+      ansible.builtin.command:
+        cmd: "grep -Eo 'cloudvault-(blue|green):800[12]' {{ cloudvault_nginx_upstream_conf }}"
+      register: active_upstream
+      changed_when: false
       tags:
         - rollback
 
-    - name: Normalize current live production release
+    - name: Normalize current live production release from upstream
       ansible.builtin.set_fact:
-        current_release_norm: "{{ (pre_rollback_version.json.release | default('')) | upper | trim }}"
+        current_release_norm: "{{ 'BLUE' if 'cloudvault-blue:8001' in active_upstream.stdout else ('GREEN' if 'cloudvault-green:8002' in active_upstream.stdout else 'UNKNOWN') }}"
       tags:
         - rollback
 
     # --------------------------------------------------------------------------
-    # SAFETY GUARD 3: VALIDATE LIVE RELEASE DATA
+    # SAFETY GUARD 3: VALIDATE LIVE RELEASE FROM UPSTREAM
     # --------------------------------------------------------------------------
-    - name: Safety Guard 3 - Validate current live release data
+    - name: Safety Guard 3 - Validate current live release from upstream
       ansible.builtin.assert:
         that:
           - current_release_norm in ['BLUE', 'GREEN']
-          - pre_rollback_version.json.version is defined
         fail_msg: >-
-          ROLLBACK REFUSED: The live version endpoint returned invalid or
-          incomplete release information.
-          Expected release to be BLUE or GREEN and version information to exist.
-          Actual release received: '{{ current_release_norm }}'.
-          Verify production health and the /api/version endpoint before retrying.
+          ROLLBACK REFUSED: Unable to identify the active production release
+          from the Nginx upstream configuration.
+          Detected value: '{{ current_release_norm }}'.
+          Verify {{ cloudvault_nginx_upstream_conf }} before retrying.
         success_msg: >-
-          Current live production release validated:
+          Current production release identified from Nginx upstream:
           {{ current_release_norm }}
-          Version: {{ pre_rollback_version.json.version }}
       tags:
         - rollback
 
@@ -159,7 +153,7 @@
           - "=================================================="
           - " INITIATING GUARDED CLOUDVAULT ROLLBACK"
           - "=================================================="
-          - "Currently Active   : {{ current_release_norm }} (v{{ pre_rollback_version.json.version }})"
+          - "Currently Active   : {{ current_release_norm }} (detected from Nginx upstream)"
           - "Rollback Mode      : {{ 'EXPLICIT TARGET' if target_release_norm != '' else 'AUTOMATIC OPPOSITE' }}"
           - "Expected Target    : {{ expected_target_norm | trim }}"
           - "Rollback Script    : {{ cloudvault_scripts_dir }}/rollback.sh"
